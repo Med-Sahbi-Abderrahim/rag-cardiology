@@ -6,6 +6,8 @@ Medical RAG chatbot: upload a cardiology PDF in an isolated temporary session, a
 
 ![QalbAI UI](screenshot.png)
 
+
+
 ## Architecture
 
 ```mermaid
@@ -47,6 +49,7 @@ The query rewriter translates the user’s Darija question into short formal Med
 - **Non-persistent** — All active sessions and uploaded documents are lost on server restart.
 
 ## Repository Layout
+
 
 ```
 rag-cardiology/
