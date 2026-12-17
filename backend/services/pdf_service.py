@@ -28,6 +28,14 @@ from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+
+class PDFValidationError(ValueError):
+    """Raised when an uploaded PDF fails validation or extraction."""
+
+
+class PDFTooLargeError(PDFValidationError):
+    """Raised when an uploaded PDF exceeds the configured size limit."""
+
 # ── Optional library imports ──────────────────────────────────────────────────
 try:
     import pdfplumber
@@ -331,14 +339,82 @@ def _extract_single_page(pdf_bytes: bytes, page_index: int) -> Tuple[int, Option
     return page_index, None
 
 
+def validate_pdf_bytes(pdf_bytes: bytes, max_size_bytes: Optional[int] = None) -> None:
+    """Validate raw PDF bytes for emptiness, size limits, header, corruption, and encryption."""
+    if not pdf_bytes:
+        raise PDFValidationError("Uploaded file is empty.")
+
+    if max_size_bytes is not None and len(pdf_bytes) > max_size_bytes:
+        max_mb = max_size_bytes / (1024 * 1024)
+        raise PDFTooLargeError(
+            f"PDF exceeds maximum allowed size of {max_mb:.1f} MB."
+        )
+
+    if b"%PDF-" not in pdf_bytes[:1024]:
+        raise PDFValidationError("Invalid file format: not a valid PDF document.")
+
+    if _HAVE_FITZ:
+        try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                if doc.is_encrypted or doc.needs_pass:
+                    raise PDFValidationError(
+                        "Encrypted or password-protected PDFs are not supported."
+                    )
+                if doc.page_count == 0:
+                    raise PDFValidationError("PDF appears to have no pages.")
+                return
+            finally:
+                doc.close()
+        except PDFValidationError:
+            raise
+        except Exception as exc:
+            raise PDFValidationError("Malformed or corrupted PDF file.") from exc
+
+    if _HAVE_PYPDF2:
+        try:
+            reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
+            if reader.is_encrypted:
+                raise PDFValidationError(
+                    "Encrypted or password-protected PDFs are not supported."
+                )
+            if len(reader.pages) == 0:
+                raise PDFValidationError("PDF appears to have no pages.")
+            return
+        except PDFValidationError:
+            raise
+        except Exception as exc:
+            raise PDFValidationError("Malformed or corrupted PDF file.") from exc
+
+    if _HAVE_PDFPLUMBER:
+        try:
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                if len(pdf.pages) == 0:
+                    raise PDFValidationError("PDF appears to have no pages.")
+                return
+        except PDFValidationError:
+            raise
+        except Exception as exc:
+            raise PDFValidationError("Malformed or corrupted PDF file.") from exc
+
+    raise PDFValidationError("No PDF parser library is available.")
+
+
 def _get_page_count(pdf_bytes: bytes) -> int:
     """Determine page count using whichever library is available."""
     if _HAVE_FITZ:
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            n = doc.page_count
-            doc.close()
-            return n
+            try:
+                if doc.is_encrypted or doc.needs_pass:
+                    raise PDFValidationError(
+                        "Encrypted or password-protected PDFs are not supported."
+                    )
+                return doc.page_count
+            finally:
+                doc.close()
+        except PDFValidationError:
+            raise
         except Exception:
             pass
     if _HAVE_PDFPLUMBER:
@@ -349,10 +425,17 @@ def _get_page_count(pdf_bytes: bytes) -> int:
             pass
     if _HAVE_PYPDF2:
         try:
-            return len(PyPDF2.PdfReader(io.BytesIO(pdf_bytes)).pages)
+            reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
+            if reader.is_encrypted:
+                raise PDFValidationError(
+                    "Encrypted or password-protected PDFs are not supported."
+                )
+            return len(reader.pages)
+        except PDFValidationError:
+            raise
         except Exception:
             pass
-    raise ValueError("Cannot determine page count — no PDF library available.")
+    raise PDFValidationError("Malformed or unreadable PDF file.")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

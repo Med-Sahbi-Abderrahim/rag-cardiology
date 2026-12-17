@@ -1,120 +1,131 @@
+import threading
+from typing import Dict, List, Optional, Tuple
+
 import faiss
 import numpy as np
 from sentence_transformers import SentenceTransformer
-from typing import List, Dict, Tuple, Optional
-import os
-import json
-from pathlib import Path
+
+from config import settings
 
 
-STORAGE_DIR = Path(os.getenv("RAG_STORAGE_PATH", "storage"))
-INDEX_PATH  = STORAGE_DIR / "index.faiss"
-CHUNKS_PATH = STORAGE_DIR / "chunks.json"
-
-STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-def save_index(index: faiss.Index, chunks: List[Dict]):
-    faiss.write_index(index, str(INDEX_PATH))
-    with open(CHUNKS_PATH, "w", encoding="utf-8") as f:
-        json.dump(chunks, f, ensure_ascii=False)
-
-def load_index() -> Tuple[Optional[faiss.Index], Optional[List[Dict]]]:
-    if INDEX_PATH.exists() and CHUNKS_PATH.exists():
-        index = faiss.read_index(str(INDEX_PATH))
-        with open(CHUNKS_PATH, "r", encoding="utf-8") as f:
-            chunks = json.load(f)
-    else:
-        return (None, None)
-    return index, chunks
-
-# -------------------------------
-# 1. Load embedding model (global)
-# -------------------------------
-model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+# Lazy-loaded shared embedding model (read-only inference across sessions)
+_model: Optional[SentenceTransformer] = None
+_model_lock = threading.Lock()
+_encode_lock = threading.Lock()
 
 
-# -------------------------------
-# 2. Create FAISS index (COSINE)
-# -------------------------------
-def create_faiss_index(chunks: List[Dict]):
-    """
-    Creates FAISS index using cosine similarity
-    Returns: index, chunks
-    """
+def get_model() -> SentenceTransformer:
+    """Lazily load and return the shared SentenceTransformer model."""
+    global _model
+    if _model is None:
+        with _model_lock:
+            if _model is None:
+                _model = SentenceTransformer(settings.embedding_model)
+    return _model
 
-    texts = [chunk["text"] for chunk in chunks]
 
-    # Generate embeddings
-    embeddings = model.encode(texts, show_progress_bar=True)
-    embeddings = np.array(embeddings).astype("float32")
+def _encode_texts(texts: List[str]) -> np.ndarray:
+    """Thread-safe embedding generation returning L2-normalized float32 vectors."""
+    embedder = get_model()
+    with _encode_lock:
+        embeddings = embedder.encode(texts, show_progress_bar=False)
+    vectors = np.array(embeddings, dtype="float32")
+    if vectors.ndim == 1:
+        vectors = vectors.reshape(1, -1)
+    faiss.normalize_L2(vectors)
+    return vectors
 
-    # 🔥 Normalize embeddings (required for cosine)
-    faiss.normalize_L2(embeddings)
 
-    # Use Inner Product (cosine after normalization)
+def create_faiss_index(
+    chunks: List[Dict],
+    document_name: Optional[str] = None,
+) -> Tuple[faiss.Index, List[Dict]]:
+    """Create a session-scoped FAISS cosine-similarity index and chunk store."""
+    if not chunks:
+        raise ValueError("Cannot create index from empty chunks.")
+
+    stored_chunks: List[Dict] = []
+    for chunk in chunks:
+        item = dict(chunk)
+        if document_name and "document" not in item:
+            item["document"] = document_name
+        stored_chunks.append(item)
+
+    texts = [chunk["text"] for chunk in stored_chunks]
+    embeddings = _encode_texts(texts)
+
     dimension = embeddings.shape[1]
     index = faiss.IndexFlatIP(dimension)
-
     index.add(embeddings)
 
-    return index, chunks
+    return index, stored_chunks
 
-"""
-# -------------------------------
-# 3. Medical query expansion
-# -------------------------------
-def expand_query(query: str) -> str:
 
-    Expand query with medical synonyms (Arabic + French + English)
-
-    expansions = {
-        "قلب": "cardiaque heart cardio",
-        "ذبحة": "angine infarctus chest pain",
-        "ضغط": "hypertension tension artérielle",
-        "نبض": "rythme cardiaque heartbeat pulse",
-    }
-
-    expanded_query = query
-
-    for key, value in expansions.items():
-        if key in query:
-            expanded_query += " " + value
-
-    return expanded_query
-
-"""
-# -------------------------------
-# 4. Search context
-# -------------------------------
-def search_context(queries: List[str], index, chunks: List[Dict], k: int = 3) -> Tuple[List[Dict], List[Dict]]:
-    """
-    Retrieve top-k relevant chunks using cosine similarity across multiple queries.
-    """
-
-    if index is None or index.ntotal == 0:
+def search_context(
+    queries: List[str],
+    index: Optional[faiss.Index],
+    chunks: List[Dict],
+    k: Optional[int] = None,
+    similarity_threshold: Optional[float] = None,
+    document_name: Optional[str] = None,
+) -> Tuple[List[Dict], List[Dict]]:
+    """Retrieve top-k relevant chunks using cosine similarity across multiple queries."""
+    if index is None or index.ntotal == 0 or not chunks:
         return [], []
 
-    SIMILARITY_THRESHOLD = 0.3
-    merged_results = {}
+    top_k = min(k or settings.retrieval_top_k, index.ntotal)
+    threshold = (
+        settings.similarity_threshold
+        if similarity_threshold is None
+        else similarity_threshold
+    )
 
-    for query in queries:
-        query_vector = model.encode([query])
-        query_vector = np.array(query_vector).astype("float32")
-        faiss.normalize_L2(query_vector)
+    clean_queries = [q.strip() for q in queries if q and q.strip()]
+    if not clean_queries:
+        return [], []
 
-        scores, indices = index.search(query_vector, k)
+    merged_results: Dict[int, float] = {}
+    query_vectors = _encode_texts(clean_queries)
+
+    for q_idx in range(len(clean_queries)):
+        query_vector = query_vectors[q_idx : q_idx + 1]
+        scores, indices = index.search(query_vector, top_k)
 
         for idx, score in zip(indices[0], scores[0]):
-            if idx == -1:
+            if idx < 0 or idx >= len(chunks):
                 continue
-            if score < SIMILARITY_THRESHOLD:
+            float_score = float(score)
+            if float_score < threshold:
                 continue
-            if idx not in merged_results or score > merged_results[idx]:
-                merged_results[idx] = score
+            if idx not in merged_results or float_score > merged_results[idx]:
+                merged_results[idx] = float_score
 
     final = sorted(merged_results.items(), key=lambda x: x[1], reverse=True)
 
-    results = [{"text": chunks[idx]["text"], "page": chunks[idx]["page"], "score": score} for idx, score in final]
-    sources = [{"text": chunks[idx]["text"], "page": chunks[idx]["page"]} for idx, score in final]
+    results: List[Dict] = []
+    sources: List[Dict] = []
+    for idx, score in final:
+        chunk = chunks[idx]
+        page = chunk.get("page")
+        reliable_page = page if isinstance(page, int) and page > 0 else None
+        rounded_score = round(score, 3) if 0.0 <= score <= 1.0 else None
+        doc_name = chunk.get("document") or document_name or "Document"
+
+        results.append(
+            {
+                "text": chunk["text"],
+                "page": reliable_page,
+                "score": rounded_score,
+            }
+        )
+        source_entry: Dict = {
+            "document": doc_name,
+            "text": chunk["text"],
+        }
+        if reliable_page is not None:
+            source_entry["page"] = reliable_page
+        if rounded_score is not None:
+            source_entry["score"] = rounded_score
+        sources.append(source_entry)
 
     return results, sources
